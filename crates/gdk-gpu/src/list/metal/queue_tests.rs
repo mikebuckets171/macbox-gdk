@@ -325,3 +325,92 @@ fn deferred_msaa_clear_completes_on_queue() {
     f.submit(list, "standalone MSAA clear");
     println!("standalone MSAA clear: no GPU command-buffer errors");
 }
+
+#[test]
+fn color_msaa_resolve_uses_normal_queue() {
+    let Some(mut f) = QueueFixture::new("color_msaa_resolve_uses_normal_queue", 3) else {
+        return;
+    };
+    let source = f.target(0, 4);
+    let destinations = [f.target(1, 1), f.target(2, 1)];
+    let readback = f.readback(5);
+    let controls = [(RED, RED_BYTES), ([0., 0., 1., 1.], [0, 0, 255, 255])];
+    let control = f.list();
+    for (i, dst) in destinations.into_iter().enumerate() {
+        f.clear(control, (i + 1) as u32, controls[i].0);
+        transition(
+            control,
+            dst,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        copy_to_readback(control, dst, readback, i);
+    }
+    f.submit(control, "single-sample clear/copy controls");
+    for (i, (_, expected)) in controls.into_iter().enumerate() {
+        assert_eq!(
+            first_wrong_pixel(readback, i, expected),
+            None,
+            "control {i}"
+        );
+        println!("clear/copy control {i}: all pixels {expected:?}");
+    }
+
+    let list = f.list();
+    f.clear(list, 0, GREEN);
+    transition(
+        list,
+        source,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+    );
+    let resolve = slot::<extern "system" fn(This, This, u32, This, u32, u32)>(list, 19 * 8);
+    let resolve_and_copy = |dst, subresource, image| {
+        transition(
+            list,
+            dst,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_RESOLVE_DEST,
+        );
+        resolve(list, dst, subresource, source, 0, RGBA8);
+        transition(
+            list,
+            dst,
+            D3D12_RESOURCE_STATE_RESOLVE_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        copy_to_readback(list, dst, readback, image);
+    };
+    // The deliberately out-of-range destination subresource must not
+    // modify subresource zero or emit a bad GPU command.
+    resolve_and_copy(destinations[0], 1, 2);
+    for (i, dst) in destinations.into_iter().enumerate() {
+        resolve_and_copy(dst, 0, i + 3);
+    }
+    f.submit(list, "repeated color resolve");
+    assert_eq!(
+        first_wrong_pixel(readback, 2, RED_BYTES),
+        None,
+        "refused resolve modified destination"
+    );
+    println!("refused resolve: destination kept its red sentinel");
+
+    let green = [0, 255, 0, 255];
+    let wrong = [0, 1].map(|i| {
+        let image = i + 3;
+        let result = first_wrong_pixel(readback, image, green);
+        if result.is_none() {
+            println!("resolve {i}: all pixels green {green:?}");
+        } else if first_wrong_pixel(readback, image, controls[i].1).is_none() {
+            println!(
+                "resolve {i}: destination kept its {:?} sentinel",
+                controls[i].1
+            );
+        }
+        result
+    });
+    assert_eq!(
+        wrong, [None; 2],
+        "resolved images must be green; mismatches are (index, RGBA)"
+    );
+}

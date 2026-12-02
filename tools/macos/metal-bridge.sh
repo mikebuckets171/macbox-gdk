@@ -63,7 +63,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 16
+#define ABI 17
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2058,6 +2058,7 @@ enum {
     K_SPATIAL_UPSCALE = 27,
     K_TEMPORAL_UPSCALE = 28,
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
+    K_RESOLVE_COLOR = 29, // multisample source and single-sample destination textures
 };
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
@@ -3512,6 +3513,28 @@ static NTSTATUS submit(void *p)
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toTexture:OBJ(o[9]) destinationSlice:o[10]
                      destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14])];
                 break;
+            case K_RESOLVE_COLOR: {
+                if (len != 3 || !o[0] || !o[1]) { ok = 0; break; }
+                END_COMPUTE
+                END_BLIT
+                END_RENDER
+                MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                MTLRenderPassColorAttachmentDescriptor *color = pass.colorAttachments[0];
+                color.texture = OBJ(o[0]);
+                color.resolveTexture = OBJ(o[1]);
+                color.loadAction = MTLLoadActionLoad;
+                // ResolveSubresource leaves the multisample source intact.
+                color.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+                render = [commands renderCommandEncoderWithDescriptor:pass];
+                if (!render) { ok = 0; break; }
+                [render waitForFence:fence beforeStages:ALL_RENDER];
+                if (rfence_armed) [render waitForFence:rfence beforeStages:ALL_RENDER];
+                st_renc++;
+                cb_encoded = 1;
+                END_RENDER
+                render_barrier_pending = 1;
+                break;
+            }
             case K_DOWNLOAD:
                 if (len != 14) { ok = 0; break; }
                 BLIT

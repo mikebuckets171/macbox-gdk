@@ -66,6 +66,8 @@ pub(crate) enum Kind {
     /// MetalFX temporal (or spatial) upscaling with depth, motion vectors,
     /// exposure, reactive mask, jitter, motion scale, and sharpening.
     TemporalUpscale = 28,
+    /// Resolve a multisample color texture into a single-sample one.
+    ResolveColor = 29,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -424,6 +426,10 @@ impl Stream {
 
     pub(crate) fn end_pass(&mut self) {
         self.push(Kind::EndPass, &[]);
+    }
+
+    pub(crate) fn resolve_color(&mut self, source: Handle, destination: Handle) {
+        self.push(Kind::ResolveColor, &[source, destination]);
     }
 
     pub(crate) fn render_pipeline(&mut self, pipeline: Handle, depth_stencil: Handle) {

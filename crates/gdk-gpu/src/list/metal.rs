@@ -16,7 +16,7 @@
 //! compute (`crate::metal::pages`). Render passes follow the render targets.
 //!
 //! Not recorded yet, and counted ([`dropped`]): indirect calls of other
-//! signatures, texture copies of depth, resolves, unordered-access clears,
+//! signatures, texture copies of depth, unordered-access clears,
 //! draws in topologies Metal has not, and what needs a page table where a
 //! view heap's twin has none (root views read through the heap, title
 //! memory).
@@ -2745,8 +2745,6 @@ extern "system" fn execute_indirect(this: This, signature: This, max: u32, recor
     });
 }
 
-/// Resolves and unordered clears: dropped for now, counted.
-
 /// A copy location's Metal texture, with the level and slice of
 /// subresource `index` and the title's format; none for a stencil plane.
 fn texture_at(resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32, u32)> {
@@ -3046,6 +3044,63 @@ impl Recording {
         self.current.stream.barrier();
         all
     }
+
+    fn resolve_color(
+        &mut self,
+        dst: This,
+        dst_sub: u32,
+        src: This,
+        src_sub: u32,
+        dxgi: u32,
+    ) -> Result<(), &'static str> {
+        use crate::metal::texture::kind;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        // Start with the identical, typed color format. Metal's native resolve
+        // support does not imply it can reinterpret or resolve other DXGI formats.
+        if dxgi != DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32 {
+            return Err("only R8G8B8A8_UNORM is supported");
+        }
+        if src_sub != 0 || dst_sub != 0 {
+            return Err("only subresource zero is supported");
+        }
+        let (_, from_desc) = crate::resource::texture_memory(src).ok_or("source is not a texture")?;
+        let (_, to_desc) = crate::resource::texture_memory(dst).ok_or("destination is not a texture")?;
+        if from_desc.format != dxgi || to_desc.format != dxgi {
+            return Err("the textures must have the requested typed format");
+        }
+        const TEXTURE_2D: u32 = 3;
+        if from_desc.dimension != TEXTURE_2D || to_desc.dimension != TEXTURE_2D {
+            return Err("both textures must be 2D");
+        }
+        if from_desc.sample_count <= 1 || to_desc.sample_count != 1 {
+            return Err("resolve must go from multisample to single sample");
+        }
+        if (from_desc.width, from_desc.height) != (to_desc.width, to_desc.height) {
+            return Err("source and destination extents differ");
+        }
+        let from = crate::metal::texture::texture(src).ok_or("no Metal source texture")?;
+        let to = crate::metal::texture::texture(dst).ok_or("no Metal destination texture")?;
+        if from.kind != kind::TWO_MULTISAMPLE || to.kind != kind::TWO {
+            return Err("array textures are unsupported");
+        }
+        if from.format != format::mtl::RGBA8_UNORM || to.format != from.format {
+            return Err("Metal backing formats do not match");
+        }
+        const RENDER_TARGET_USAGE: u64 = 4;
+        if from.usage & to.usage & RENDER_TARGET_USAGE == 0 {
+            return Err("both Metal textures must support render-target use");
+        }
+
+        self.flush_clears_for(src);
+        self.flush_clears_for(dst);
+        self.end_pass();
+        self.current.stream.resolve_color(from.handle, to.handle);
+        to.gpu_wrote();
+        self.current.keep.extend([from, to]);
+        self.note_texback(dst);
+        Ok(())
+    }
 }
 
 extern "system" fn copy_texture_region(
@@ -3093,7 +3148,16 @@ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32
     copy_resource(this, dst, src);
 }
 
-extern "system" fn resolve(_: This, _: This, _: u32, _: This, _: u32, _: u32) {}
+extern "system" fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u32, dxgi: u32) {
+    with(this, |r| {
+        if let Err(reason) = r.resolve_color(dst, dst_sub, src, src_sub, dxgi) {
+            static REFUSED: AtomicU64 = AtomicU64::new(0);
+            if REFUSED.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(reason, dxgi, src_sub, dst_sub, "metal: ResolveSubresource omitted");
+            }
+        }
+    });
+}
 
 extern "system" fn clear_unordered_uint(
     this: This,

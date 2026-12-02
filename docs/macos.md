@@ -31,6 +31,8 @@ sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh
 
 This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-windows/macbox_metal.dll`. If you invoke `gdk-run.exe` directly under Wine without `tools/macos/run.sh`, set `MACBOX_GPU=metal`, `WINEDLLPATH=/path/to/target/metal`, `MACBOX_METAL_DLL=Z:\path\to\target\metal\x86_64-windows\macbox_metal.dll`, and `MACBOX_MSC_LIB=/path/to/libmetalirconverter.dylib`.
 
+Native Metal `ResolveSubresource` supports whole subresource zero of matching, non-array 2D `R8G8B8A8_UNORM` textures, from multisample to single sample. The multisample source is preserved. Both textures need Metal render-target usage; a destination created without `ALLOW_RENDER_TARGET` is outside this path unless its backing already has that usage. Other formats, depth/stencil, and other subresources are unsupported. Refused resolves leave the destination unchanged and produce a rate-limited warning.
+
 ## Key Environment Variables
 
 | Variable | Effect |
