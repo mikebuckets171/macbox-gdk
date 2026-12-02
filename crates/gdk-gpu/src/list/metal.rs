@@ -824,6 +824,64 @@ impl Recording {
         }
     }
 
+    /// Clear selected rectangles through the writable planes, then update the
+    /// render attachment before anything can read it (including texture copy-back).
+    fn clear_partial_depth_stencil(&mut self, t: &Arc<MetalTexture>, rects: &[super::Rect], flags: u32, depth: f32, stencil: u8) -> bool {
+        use crate::metal::texture::{DEPTH, TWIN, kind::TWO};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+
+        if t.kind != TWO || t.samples != 1 || t.mips != 1
+            || t.console_format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT.0 as u32
+            || t.format != format::mtl::DEPTH32_FLOAT_STENCIL8
+        {
+            return false;
+        }
+        let Some(twin) = t.depth_twin() else { return false };
+        let [depth_plane, stencil_plane] = twin.planes.as_slice() else { return false };
+        // Both planes make a round trip. Check all views before changing
+        // which side is authoritative, even for a one-plane clear.
+        for (texture, format) in [
+            (t, t.format),
+            (t, format::mtl::X32_STENCIL8),
+            (depth_plane, depth_plane.format),
+            (stencil_plane, stencil_plane.format),
+        ] {
+            if texture.view((format, TWO, 0, 1, 0, 1, 0)).is_none() {
+                return false;
+            }
+        }
+        let mut regions = rects.iter().filter_map(|rc| {
+            let x0 = rc.left.max(0) as u32;
+            let y0 = rc.top.max(0) as u32;
+            let x1 = (rc.right.max(0) as u32).min(t.width);
+            let y1 = (rc.bottom.max(0) as u32).min(t.height);
+            (x0 < x1 && y0 < y1).then(|| (
+                u64::from(x0) | u64::from(y0) << 32,
+                u64::from(x1 - x0) | u64::from(y1 - y0) << 32,
+            ))
+        }).peekable();
+        if regions.peek().is_none() || flags & 3 == 0 {
+            return true;
+        }
+
+        self.flush_clears_for_handle(t.handle);
+        self.end_pass();
+        self.use_depth_twin(t, TWIN, true);
+        let s = &mut self.current.stream;
+        const CLEAR_UINT_2D: u64 = 2;
+        let depth_bits = depth.clamp(0.0, 1.0).to_bits();
+        for (origin, size) in regions {
+            if flags & 1 != 0 {
+                s.clear_uav(CLEAR_UINT_2D, depth_plane.handle, origin, size, 1, [depth_bits, 0, 0, 0]);
+            }
+            if flags & 2 != 0 {
+                s.clear_uav(CLEAR_UINT_2D, stencil_plane.handle, origin, size, 1, [u32::from(stencil), 0, 0, 0]);
+            }
+        }
+        self.use_depth_twin(t, DEPTH, false);
+        true
+    }
+
     /// Applies depth/stencil descriptor uses collected by `arguments`.
     fn apply_pending_twin_uses(&mut self) {
         use crate::metal::texture::{DEPTH, TWIN};
@@ -2428,18 +2486,22 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
     with_state(this, |r| {
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, true) {
-            t.written.store(crate::frame::current(), Ordering::Relaxed);
-            crate::metal::texture::note_target(&t);
-            r.note_texback(record.resource);
-            if !rects.is_empty()
+            let partial = !rects.is_empty()
                 && !(rects.len() == 1
                     && rects[0].left <= 0
                     && rects[0].top <= 0
                     && rects[0].right >= size.0 as i32
-                    && rects[0].bottom >= size.1 as i32)
-            {
+                    && rects[0].bottom >= size.1 as i32);
+            if partial && !r.clear_partial_depth_stencil(&t, rects, flags, depth, stencil) {
                 static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| tracing::warn!(count = rects.len(), ?size, "metal: partial-rect clear_dsv cleared whole target"));
+                SAID.call_once(|| tracing::warn!(format = t.console_format, samples = t.samples, "metal: unsupported partial depth/stencil clear omitted"));
+                return;
+            }
+            t.written.store(crate::frame::current(), Ordering::Relaxed);
+            crate::metal::texture::note_target(&t);
+            r.note_texback(record.resource);
+            if partial {
+                return;
             }
             if r.open_pass_uses_handle(t.handle) {
                 r.end_pass();
@@ -3708,5 +3770,129 @@ mod tests {
             assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
+    }
+
+    #[test]
+    fn partial_depth_stencil_clears_keep_pixels_and_planes_outside_the_request() {
+        use crate::metal::texture::DEPTH;
+        use crate::object::{HRESULT, S_OK, release_ref, slot};
+        use crate::resource::test_depth_stencil;
+        use std::ptr::null;
+        use std::time::{Duration, Instant};
+
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED partial_depth_stencil_clears_keep_pixels_and_planes_outside_the_request: no Metal bridge");
+            return;
+        };
+        const SIDE: usize = 16;
+        const PITCH: usize = 256;
+        const PLANE_BYTES: usize = SIDE * PITCH;
+        const SNAPSHOTS: usize = 5;
+        const DEPTH_CLEAR: u32 = 1;
+        const STENCIL_CLEAR: u32 = 2;
+        let resource = test_depth_stencil(SIDE as u64, SIDE as u32);
+        let texture = crate::metal::texture::texture(resource).expect("Metal depth/stencil attachment");
+        assert_eq!(texture.format, format::mtl::DEPTH32_FLOAT_STENCIL8);
+        let twin = texture.depth_twin().expect("depth/stencil readback twin");
+        assert_eq!(twin.planes.len(), 2, "independent depth and stencil planes");
+        let output = m.new_buffer(65536).expect("readback buffer");
+
+        let mut allocator = null();
+        assert_eq!(super::super::create_allocator(null(), 0, &super::super::ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null();
+        assert_eq!(super::super::create_list(null(), 0, 0, allocator, null(), &super::super::LIST_IIDS[0], &mut list), S_OK);
+        let clear: extern "system" fn(This, u64, u32, f32, u8, u32, *const super::super::Rect) = slot(list, 8 * 51);
+        let close: extern "system" fn(This) -> HRESULT = slot(list, 8 * 9);
+        // An aligned descriptor slot of the size used by the descriptor writer.
+        let mut descriptor = [0u64; 14];
+        let handle = descriptor.as_mut_ptr() as u64;
+        crate::descriptor::create_dsv(null(), resource, null(), handle);
+        let depth_rect = super::super::Rect { left: 3, top: 2, right: 11, bottom: 10 };
+        let stencil_rect = super::super::Rect { left: 7, top: 6, right: 14, bottom: 14 };
+
+        let readback = |list: This, image: usize| {
+            with_state(list, |r| {
+                r.flush_clears_for(resource);
+                // Observe the actual depth/stencil attachment, even if a
+                // future implementation updates its twin first.
+                r.use_depth_twin(&texture, DEPTH, false);
+                let stream = &mut r.current.stream;
+                stream.barrier();
+                assert!(texture.record_twin_sync(false, stream), "record depth and stencil extraction");
+                stream.barrier();
+                for (plane, surface) in twin.planes.iter().enumerate() {
+                    let offset = ((image * 2 + plane) * PLANE_BYTES) as u64;
+                    stream.download(surface.handle, 0, 0, [0; 3], [SIDE as u32, SIDE as u32, 1], output.handle, offset, PITCH as u64, PLANE_BYTES as u64);
+                }
+                stream.barrier();
+            });
+        };
+        let mut partial_list = null();
+        assert_eq!(super::super::create_list(null(), 0, 0, allocator, null(), &super::super::LIST_IIDS[0], &mut partial_list), S_OK);
+        clear(list, handle, DEPTH_CLEAR | STENCIL_CLEAR, 0.75, 0x5a, 0, null());
+        readback(list, 0);
+        clear(list, handle, DEPTH_CLEAR, 0.5, 0x13, 0, null());
+        readback(list, 1);
+        clear(list, handle, STENCIL_CLEAR, 0.0, 0x6b, 0, null());
+        readback(list, 2);
+        clear(partial_list, handle, DEPTH_CLEAR, 0.25, 0x13, 1, &depth_rect);
+        readback(partial_list, 3);
+        clear(partial_list, handle, STENCIL_CLEAR, 0.0, 0xa7, 1, &stencil_rect);
+        readback(partial_list, 4);
+
+        let queue = crate::queue::test_queue();
+        let execute: extern "system" fn(This, u32, *const This) = slot(queue, 8 * 10);
+        let mut fence = null();
+        assert_eq!(crate::fence::create(null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+        let errors = m.errors();
+        assert_eq!(close(list), S_OK);
+        assert_eq!(close(partial_list), S_OK);
+        let lists = [list, partial_list];
+        execute(queue, lists.len() as u32, lists.as_ptr());
+        crate::metal::queue::signal(queue, fence, 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::fence::value(fence) < 1 {
+            assert!(Instant::now() < deadline, "the GPU queue did not signal its fence");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(m.errors(), errors, "a GPU error invalidates the readback controls");
+
+        // SAFETY: all five pairs of planes fit in the shared allocation, and the GPU finished.
+        let bytes = unsafe { std::slice::from_raw_parts(output.cpu as *const u8, 2 * SNAPSHOTS * PLANE_BYTES) };
+        let pixel = |image, x, y| {
+            let row = image * 2 * PLANE_BYTES + y * PITCH;
+            let depth = row + x * 4;
+            let stencil = row + PLANE_BYTES + x;
+            (u32::from_le_bytes(bytes[depth..depth + 4].try_into().unwrap()), bytes[stencil])
+        };
+        let contains = |r: &super::super::Rect, x: usize, y: usize| {
+            (r.left..r.right).contains(&(x as i32)) && (r.top..r.bottom).contains(&(y as i32))
+        };
+        let controls = [(0.75f32.to_bits(), 0x5a), (0.5f32.to_bits(), 0x5a), (0.5f32.to_bits(), 0x6b)];
+        let mut wrong = [0usize; 4];
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                for (image, expected) in controls.into_iter().enumerate() {
+                    assert_eq!(pixel(image, x, y), expected, "full-clear/readback control {image} at ({x}, {y})");
+                }
+                let after_depth = pixel(3, x, y);
+                let after_stencil = pixel(4, x, y);
+                let expected_depth = if contains(&depth_rect, x, y) { 0.25f32 } else { 0.5f32 };
+                let expected_stencil = if contains(&stencil_rect, x, y) { 0xa7 } else { 0x6b };
+                wrong[0] += usize::from(after_depth.0 != expected_depth.to_bits());
+                wrong[1] += usize::from(after_depth.1 != 0x6b);
+                wrong[2] += usize::from(after_stencil.1 != expected_stencil);
+                // Compare successive observations to isolate a plane-mask
+                // failure from any earlier wrong depth rectangle.
+                wrong[3] += usize::from(after_stencil.0 != after_depth.0);
+            }
+        }
+
+        for object in [list, partial_list, allocator, resource, fence, queue] {
+            release_ref(object);
+        }
+        m.release(output.handle);
+        println!("all three full-clear/readback controls passed on both planes");
+        assert_eq!(wrong, [0; 4], "wrong pixels: depth rectangle, preserved stencil, stencil rectangle, preserved depth");
     }
 }

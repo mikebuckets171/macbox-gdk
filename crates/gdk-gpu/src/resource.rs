@@ -3064,6 +3064,26 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 /// `format`, console layout `layout` (1 linear), one mip.
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) -> This {
+    make_test_texture(width, height, format, layout, 0, 0)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_depth_stencil(width: u64, height: u32) -> This {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+
+    make_test_texture(
+        width,
+        height,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT.0 as u32,
+        0,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32,
+    )
+}
+
+#[cfg(all(test, windows))]
+fn make_test_texture(width: u64, height: u32, format: u32, layout: u32, flags: u32, state: u32) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3082,7 +3102,7 @@ pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) ->
         sample_count: 1,
         sample_quality: 0,
         layout,
-        flags: 0,
+        flags,
     };
     let mut out = std::ptr::null();
     let hr = create_committed(
@@ -3090,7 +3110,7 @@ pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) ->
         &heap,
         0,
         &desc,
-        0,
+        state,
         std::ptr::null(),
         &RESOURCE_IIDS[0],
         &mut out,
