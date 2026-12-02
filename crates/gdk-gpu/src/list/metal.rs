@@ -825,7 +825,8 @@ impl Recording {
     }
 
     /// Clear selected rectangles through the writable planes, then update the
-    /// render attachment before anything can read it (including texture copy-back).
+    /// render attachment before anything can read it. Called only when a
+    /// selected plane and at least one visible rectangle remain.
     fn clear_partial_depth_stencil(&mut self, t: &Arc<MetalTexture>, rects: &[super::Rect], flags: u32, depth: f32, stencil: u8) -> bool {
         use crate::metal::texture::{DEPTH, TWIN, kind::TWO};
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
@@ -850,27 +851,15 @@ impl Recording {
                 return false;
             }
         }
-        let mut regions = rects.iter().filter_map(|rc| {
-            let x0 = rc.left.max(0) as u32;
-            let y0 = rc.top.max(0) as u32;
-            let x1 = (rc.right.max(0) as u32).min(t.width);
-            let y1 = (rc.bottom.max(0) as u32).min(t.height);
-            (x0 < x1 && y0 < y1).then(|| (
-                u64::from(x0) | u64::from(y0) << 32,
-                u64::from(x1 - x0) | u64::from(y1 - y0) << 32,
-            ))
-        }).peekable();
-        if regions.peek().is_none() || flags & 3 == 0 {
-            return true;
-        }
-
         self.flush_clears_for_handle(t.handle);
         self.end_pass();
         self.use_depth_twin(t, TWIN, true);
         let s = &mut self.current.stream;
         const CLEAR_UINT_2D: u64 = 2;
         let depth_bits = depth.clamp(0.0, 1.0).to_bits();
-        for (origin, size) in regions {
+        for [x0, y0, x1, y1] in rects.iter().filter_map(|rect| clip_depth_clear(rect, (t.width, t.height))) {
+            let origin = u64::from(x0) | u64::from(y0) << 32;
+            let size = u64::from(x1 - x0) | u64::from(y1 - y0) << 32;
             if flags & 1 != 0 {
                 s.clear_uav(CLEAR_UINT_2D, depth_plane.handle, origin, size, 1, [depth_bits, 0, 0, 0]);
             }
@@ -2480,18 +2469,63 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     });
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DepthClearArea {
+    Empty,
+    Full,
+    Partial,
+}
+
+fn clip_depth_clear(rect: &super::Rect, size: (u32, u32)) -> Option<[u32; 4]> {
+    let x0 = rect.left.max(0) as u32;
+    let y0 = rect.top.max(0) as u32;
+    let x1 = (rect.right.max(0) as u32).min(size.0);
+    let y1 = (rect.bottom.max(0) as u32).min(size.1);
+    (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
+}
+
+fn depth_clear_area(rects: &[super::Rect], size: (u32, u32)) -> DepthClearArea {
+    if rects.is_empty()
+        || matches!(rects, [one] if clip_depth_clear(one, size) == Some([0, 0, size.0, size.1]))
+    {
+        DepthClearArea::Full
+    } else if rects.iter().any(|rect| clip_depth_clear(rect, size).is_some()) {
+        DepthClearArea::Partial
+    } else {
+        DepthClearArea::Empty
+    }
+}
+
 extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil: u8, count: u32, rects: *const super::Rect) {
+    let flags = flags & 3;
+    if flags == 0 {
+        return;
+    }
     let Some(record) = crate::descriptor::dsv_record(handle) else { return };
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
+    let area = if rects.is_empty() {
+        DepthClearArea::Full
+    } else {
+        // Use the view's mip extent without touching the Metal texture cache
+        // or the command list for a wholly clipped clear.
+        let Some((_, desc)) = crate::resource::texture_memory(record.resource) else { return };
+        let (level, _, _) = view_subresources(&record.key().1, true, 1);
+        if level >= crate::resource::mip_count(&desc) {
+            return;
+        }
+        let size = (
+            (desc.width as u32).checked_shr(level).unwrap_or(0).max(1),
+            desc.height.checked_shr(level).unwrap_or(0).max(1),
+        );
+        depth_clear_area(rects, size)
+    };
+    if area == DepthClearArea::Empty {
+        return;
+    }
+    let partial = area == DepthClearArea::Partial;
     with_state(this, |r| {
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, true) {
-            let partial = !rects.is_empty()
-                && !(rects.len() == 1
-                    && rects[0].left <= 0
-                    && rects[0].top <= 0
-                    && rects[0].right >= size.0 as i32
-                    && rects[0].bottom >= size.1 as i32);
             if partial && !r.clear_partial_depth_stencil(&t, rects, flags, depth, stencil) {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| tracing::warn!(format = t.console_format, samples = t.samples, "metal: unsupported partial depth/stencil clear omitted"));
@@ -3770,6 +3804,56 @@ mod tests {
             assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
+    }
+
+    #[test]
+    fn empty_partial_depth_stencil_clears_do_not_record_or_allocate_a_twin() {
+        use crate::object::{S_OK, release_ref, slot};
+        use crate::resource::test_depth_stencil;
+        use super::super::Rect;
+        use std::ptr::null;
+
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED empty_partial_depth_stencil_clears_do_not_record_or_allocate_a_twin: no Metal bridge");
+            return;
+        }
+        let mut allocator = null();
+        assert_eq!(super::super::create_allocator(null(), 0, &super::super::ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null();
+        assert_eq!(super::super::create_list(null(), 0, 0, allocator, null(), &super::super::LIST_IIDS[0], &mut list), S_OK);
+        let clear: extern "system" fn(This, u64, u32, f32, u8, u32, *const Rect) = slot(list, 8 * 51);
+        let clipped = [
+            Rect { left: 1, top: 2, right: 1, bottom: 5 },
+            Rect { left: -4, top: -4, right: 0, bottom: 5 },
+            Rect { left: 16, top: 0, right: 20, bottom: 8 },
+        ];
+        let visible = [Rect { left: 1, top: 1, right: 4, bottom: 4 }];
+        let cases = [(test_depth_stencil(16, 16), 3, &clipped[..]), (test_depth_stencil(16, 16), 0, &visible[..])];
+        let results = cases.map(|(resource, flags, rects)| {
+            let texture = crate::metal::texture::texture(resource).expect("Metal depth/stencil attachment");
+            let before = texture.written.load(Ordering::Relaxed);
+            assert!(texture.twin_newer().is_none(), "fixture must start without a twin");
+            let mut descriptor = [0u64; 14];
+            let handle = descriptor.as_mut_ptr() as u64;
+            crate::descriptor::create_dsv(null(), resource, null(), handle);
+            clear(list, handle, flags, 0.25, 0xa7, rects.len() as u32, rects.as_ptr());
+            (texture.twin_newer().is_some(), texture.written.load(Ordering::Relaxed) != before)
+        });
+        with_state(list, |r| {
+            assert!(r.current.stream.is_empty());
+            assert!(r.current.keep.is_empty());
+            assert!(r.pending_clears.is_empty());
+            assert!(r.twin_uses.is_empty());
+            assert!(r.texback_targets.is_empty());
+        });
+        for object in [list, allocator] {
+            release_ref(object);
+        }
+        for (resource, _, _) in cases {
+            release_ref(resource);
+        }
+        println!("no-op clear (twin allocated, written stamp changed), clipped then unselected: {results:?}");
+        assert_eq!(results, [(false, false); 2]);
     }
 
     #[test]

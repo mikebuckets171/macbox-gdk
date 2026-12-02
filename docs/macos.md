@@ -31,7 +31,7 @@ sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh
 
 This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-windows/macbox_metal.dll`. If you invoke `gdk-run.exe` directly under Wine without `tools/macos/run.sh`, set `MACBOX_GPU=metal`, `WINEDLLPATH=/path/to/target/metal`, `MACBOX_METAL_DLL=Z:\path\to\target\metal\x86_64-windows\macbox_metal.dll`, and `MACBOX_MSC_LIB=/path/to/libmetalirconverter.dylib`.
 
-Native Metal supports partial `ClearDepthStencilView` rectangles on single-sample, non-array `D32_FLOAT_S8X24_UINT` textures with one mip level. Other partial depth/stencil clears are omitted with a warning rather than clearing the whole view.
+Native Metal supports partial `ClearDepthStencilView` rectangles on single-sample, non-array textures created as `D32_FLOAT_S8X24_UINT` with one mip level. Partial clears of other formats, typeless resources with a typed view, array or mipmapped textures, and multisample textures are omitted with a warning rather than clearing the whole view. A zero rectangle count still clears the full view; a nonempty rectangle list with no pixels left after clipping is a no-op.
 
 ## Key Environment Variables
 
