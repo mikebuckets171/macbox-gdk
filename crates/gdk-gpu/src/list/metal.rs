@@ -671,20 +671,21 @@ impl Recording {
             }
         } else {
             a.load = 1;
+            let samples = c.tex.samples;
             if layered && first == 0 {
-                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, samples, c.slice_count);
                 self.current.stream.end_pass();
             } else if layered
                 && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
             {
                 a.texture = v.handle;
                 a.slice = 0;
-                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
+                self.current.stream.pass(&[(a, c.color)], None, None, c.size, samples, c.slice_count);
                 self.current.stream.end_pass();
             } else {
                 for s in 0..c.slice_count {
                     a.slice = first + s as u16;
-                    self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, 1);
+                    self.current.stream.pass(&[(a, c.color)], None, None, c.size, samples, 1);
                     self.current.stream.end_pass();
                 }
             }
@@ -3470,6 +3471,9 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     }
     f
 }
+
+#[cfg(test)]
+mod queue_tests;
 
 #[cfg(test)]
 mod tests {
