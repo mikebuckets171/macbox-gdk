@@ -349,6 +349,14 @@ const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
+struct StagingWaiter {
+    lane: u64,
+    seq: u64,
+    /// Charge bypasses against one another immediately, but keep them out of
+    /// ordinary class selection until this read starts or its queue closes.
+    class_cost: [u64; 3],
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     next_id: u64,
@@ -357,8 +365,8 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
-    /// The lane and sequence of a blocked head we let another queue bypass.
-    staging_waiter: Option<(u64, u64)>,
+    /// The blocked read that first allowed backfill, and the deferred charges.
+    staging_waiter: Option<StagingWaiter>,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -585,25 +593,27 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        let preferred = self.next_lane(|_, _| true)?;
-        // A close or an ordered Submit releasing an earlier held read can
-        // invalidate the reservation. Never skip a lane's current head.
-        let waiter = self.staging_waiter.filter(|&(id, seq)| {
-            self.lanes
-                .get(&id)
-                .and_then(|lane| lane.reads.first_key_value())
-                .is_some_and(|(&head, _)| head == seq)
-        });
-        let id = waiter.map_or(preferred, |(id, _)| id);
-        let (&seq, request) = self.lanes[&id].reads.first_key_value()?;
+        // An ordered Submit can put an earlier read ahead of the waiter.
+        // Keep the charges deferred, but always rank the queue's current head.
+        if let Some(waiter) = &self.staging_waiter
+            && !self
+                .lanes
+                .get(&waiter.lane)
+                .is_some_and(|lane| lane.reads.contains_key(&waiter.seq))
+        {
+            self.charge_backfills();
+        }
+        let preferred = self.next_lane([0; 3], |_, _| true)?;
+        let (&seq, request) = self.lanes[&preferred].reads.first_key_value()?;
         let staging = staging_bytes(request);
         let (id, staging) = if self.staged > 0 && self.staged + staging > self.staging {
             // Only direct reads from other queues can pass: they need no
             // staging or decompression scratch. An oversized read still
             // runs without new dispatches until it releases staging.
             let other = if self.staged <= self.staging {
-                self.next_lane(|other, request| {
-                    other != id && request.options & !MEMORY_SOURCE == 0
+                let cost = self.staging_waiter.as_ref().map_or([0; 3], |w| w.class_cost);
+                self.next_lane(cost, |other, request| {
+                    other != preferred && request.options & !MEMORY_SOURCE == 0
                 })
             } else {
                 None
@@ -613,13 +623,14 @@ impl Lanes {
                 self.refused += 1;
                 return None;
             };
-            // Charge the bypassed work normally, but don't let its class
-            // clock move the blocked read behind another staging consumer.
-            self.staging_waiter = Some((id, seq));
+            self.staging_waiter.get_or_insert(StagingWaiter {
+                lane: preferred,
+                seq,
+                class_cost: [0; 3],
+            });
             (other, 0)
         } else {
-            self.staging_waiter = None;
-            (id, staging)
+            (preferred, staging)
         };
         let lane = self.lanes.get_mut(&id)?;
         let (seq, request) = lane.reads.pop_first()?;
@@ -627,14 +638,22 @@ impl Lanes {
         self.staged += staging;
         let class = lane.class;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        let cost = size * COST[class];
         if id == preferred {
-            // Only an in-order selection moves the clocks that newly
-            // submitted classes and lanes inherit.
             self.now = self.clock[class];
             self.lane_now[class] = lane.clock;
+            self.clock[class] += cost;
+        } else {
+            self.staging_waiter.as_mut().unwrap().class_cost[class] += cost;
         }
-        self.clock[class] += size * COST[class];
         lane.clock += size;
+        if self
+            .staging_waiter
+            .as_ref()
+            .is_some_and(|w| (w.lane, w.seq) == (id, seq))
+        {
+            self.charge_backfills();
+        }
         Some(Job {
             lane: id,
             seq,
@@ -643,16 +662,25 @@ impl Lanes {
         })
     }
 
-    fn next_lane(&self, eligible: impl Fn(u64, &Request) -> bool) -> Option<u64> {
+    fn next_lane(&self, cost: [u64; 3], eligible: impl Fn(u64, &Request) -> bool) -> Option<u64> {
         self.lanes
             .iter()
             .filter_map(|(&id, lane)| {
                 let (&seq, request) = lane.reads.first_key_value()?;
-                let rank = (self.clock[lane.class], lane.class, lane.clock, seq, id);
+                let class = lane.class;
+                let rank = (self.clock[class] + cost[class], class, lane.clock, seq, id);
                 eligible(id, request).then_some(rank)
             })
             .min()
             .map(|(_, _, _, _, id)| id)
+    }
+
+    fn charge_backfills(&mut self) {
+        if let Some(waiter) = self.staging_waiter.take() {
+            for (clock, cost) in self.clock.iter_mut().zip(waiter.class_cost) {
+                *clock += cost;
+            }
+        }
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -1673,14 +1701,14 @@ mod tests {
             l.finish(&raw, Ok(()));
             assert_eq!(l.staged, 60);
         }
-        // The backfilled queue shared the waiter's class and used enough
-        // service to make the other buffered queue rank ahead of that class.
-        assert!(l.clock[2] > l.clock[1]);
+        // The backfilled work would make the other buffered queue rank
+        // ahead if it were charged before the waiting read got a start.
         read(&mut l, 2, 0, 16);
         l.submit(2);
         l.finish(&active, Ok(()));
         let large = l.start().unwrap();
         assert_eq!((large.lane, large.staging, l.staged), (1, 120, 120));
+        assert_eq!(l.clock[2], 64 * 16 + 120);
         assert!(l.start().is_none(), "no new read starts while over budget");
         l.finish(&large, Ok(()));
         let next = l.start().unwrap();
@@ -1722,6 +1750,74 @@ mod tests {
         l.finish(&active, Ok(()));
         let next = l.start().unwrap();
         assert_eq!((next.lane, next.staging), (1, 80));
+    }
+
+    #[test]
+    fn a_new_deserving_buffered_queue_can_use_free_staging() {
+        let mut l = lanes(100);
+        for (id, priority) in [(0, 0), (1, 0), (2, 0), (3, 1)] {
+            l.lanes.insert(id, Lane::new(priority, 64));
+        }
+        read(&mut l, 0, ZLIB, 60);
+        l.submit(0);
+        let active = l.start().unwrap();
+        read(&mut l, 1, ZLIB, 80);
+        l.submit(1);
+        read(&mut l, 2, MEMORY_SOURCE, 16);
+        l.submit(2);
+        // On main this attempt waits; with a bypass it starts the raw read.
+        if let Some(raw) = l.start() {
+            assert_eq!((raw.lane, raw.staging), (2, 0));
+            l.finish(&raw, Ok(()));
+        }
+        // This newly active class has a lower virtual time than the busy
+        // class even without any raw reads having started.
+        read(&mut l, 3, ZLIB, 20);
+        l.submit(3);
+        let newcomer = l.start();
+        assert_eq!(
+            newcomer.as_ref().map(|job| (job.lane, job.staging, l.staged)),
+            Some((3, 20, 80)),
+        );
+        l.finish(&newcomer.unwrap(), Ok(()));
+        l.finish(&active, Ok(()));
+        let waiting = l.start().unwrap();
+        assert_eq!((waiting.lane, waiting.staging, l.staged), (1, 80, 80));
+    }
+
+    #[test]
+    fn a_held_earlier_read_keeps_its_rank_and_a_closed_waiter_drops_out() {
+        let mut l = lanes(100);
+        l.ordered = true;
+        for (id, priority) in [(0, 0), (1, 1), (2, 1), (3, 0)] {
+            l.lanes.insert(id, Lane::new(priority, 64));
+        }
+        read(&mut l, 0, ZLIB, 60);
+        l.submit(0);
+        let _active = l.start().unwrap();
+        read(&mut l, 1, PAGE_DESTINATION, 20);
+        read(&mut l, 1, ZLIB, 80);
+        l.submit_as(1, false);
+        read(&mut l, 3, ZLIB, 40);
+        l.submit(3);
+        read(&mut l, 2, 0, 640);
+        l.submit(2);
+        if let Some(raw) = l.start() {
+            assert_eq!((raw.lane, raw.staging), (2, 0));
+            l.finish(&raw, Ok(()));
+        }
+        l.submit(1);
+        let earlier = l.start().unwrap();
+        assert_eq!(
+            (earlier.lane, earlier.request.options, l.staged),
+            (1, PAGE_DESTINATION, 80),
+        );
+        l.finish(&earlier, Ok(()));
+        // Model the scheduler state after these two queues have closed.
+        l.lanes.remove(&1);
+        l.lanes.remove(&2);
+        let other = l.start().unwrap();
+        assert_eq!((other.lane, other.staging, l.staged), (3, 40, 100));
     }
 
     #[test]
