@@ -2945,6 +2945,41 @@ fn scalar_min_max_set_scc_from_the_compare() {
     defect(scalar_probes(), SCC_MIN_MAX);
 }
 
+/// RDNA2 ISA §12.1, opcodes 46–49: SCC is unsigned overflow
+/// of the shift-and-add, independently of the truncated destination.
+#[test]
+fn scalar_shift_add_sets_scc_on_unsigned_overflow() {
+    let control = sop2_probe(
+        0x00, // s_add_u32
+        pairs(&[0, 1, u32::MAX], &[0, 1]),
+        |a, b| {
+            let (result, carry) = a.overflowing_add(b);
+            (result, Some(carry))
+        },
+    );
+    assert_clean(check(&[control]));
+
+    let probes: Vec<_> = (1..=4)
+        .map(|shift| {
+            let step = 1u32 << shift;
+            let last_in_range = u32::MAX >> shift;
+            let inputs = [
+                [0, 0, 0, OLD],                    // zero without overflow
+                [1, 2, 0, OLD],                    // nonzero without overflow
+                [last_in_range, step - 1, 0, OLD], // largest in-range result
+                [last_in_range, step, 0, OLD],     // addition overflows to zero
+                [last_in_range, step + 1, 0, OLD], // addition overflows to one
+                [last_in_range + 1, 0, 0, OLD],    // shift alone overflows
+            ];
+            scalar_out(sop2(0x2D + shift, 20, s(16), s(17)), inputs.to_vec(), move |i| {
+                let wide = (u64::from(i[0]) << shift) + u64::from(i[1]);
+                (wide as u32, Some(wide > u64::from(u32::MAX)))
+            })
+        })
+        .collect();
+    assert_clean(check(&probes));
+}
+
 /// `v_cvt_flr_i32_f32`/`v_cvt_rpi_i32_f32` saturate a NaN by its sign and
 /// add the half exactly (measured on RDNA2, gfx1035/gfx1036, by the
 /// RDNA2 project). Was a defect: NaN gave 0 and x + 0.5 was rounded

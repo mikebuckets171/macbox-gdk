@@ -4774,9 +4774,18 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
-                let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let shift = u32::from(name.as_bytes()[6] - b'0');
+                let low_shift = self.s.m.i32(shift);
+                let low = self.s.m.bin(c, Bin::Shl, a, low_shift);
+                let (result, add_carry) = self.add_sub_carry(c, true, low, b, None);
+                // SCC reports overflow of the full shift-and-add (RDNA2 ISA
+                // §12.1): bits shifted out of src0, or carry from the low sum.
+                let high_shift = self.s.m.i32(32 - shift);
+                let high = self.s.m.bin(c, Bin::LShr, a, high_shift);
+                let zero = self.s.m.i32(0);
+                let shift_carry = self.s.m.cmp(c, pred::NE, high, zero);
+                let overflow = self.s.m.bin(c, Bin::Or, shift_carry, add_carry);
+                (result, Some(overflow))
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
