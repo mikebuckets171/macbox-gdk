@@ -357,6 +357,8 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    /// The lane and sequence of a blocked head we let another queue bypass.
+    staging_waiter: Option<(u64, u64)>,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -469,6 +471,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    staging_waiter: None,
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -582,27 +585,55 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
-            .min()?;
+        let preferred = self.next_lane(|_, _| true)?;
+        // A close or an ordered Submit releasing an earlier held read can
+        // invalidate the reservation. Never skip a lane's current head.
+        let waiter = self.staging_waiter.filter(|&(id, seq)| {
+            self.lanes
+                .get(&id)
+                .and_then(|lane| lane.reads.first_key_value())
+                .is_some_and(|(&head, _)| head == seq)
+        });
+        let id = waiter.map_or(preferred, |(id, _)| id);
+        let (&seq, request) = self.lanes[&id].reads.first_key_value()?;
+        let staging = staging_bytes(request);
+        let (id, staging) = if self.staged > 0 && self.staged + staging > self.staging {
+            // Only direct reads from other queues can pass: they need no
+            // staging or decompression scratch. An oversized read still
+            // runs without new dispatches until it releases staging.
+            let other = if self.staged <= self.staging {
+                self.next_lane(|other, request| {
+                    other != id && request.options & !MEMORY_SOURCE == 0
+                })
+            } else {
+                None
+            };
+            let Some(other) = other else {
+                self.starved = true;
+                self.refused += 1;
+                return None;
+            };
+            // Charge the bypassed work normally, but don't let its class
+            // clock move the blocked read behind another staging consumer.
+            self.staging_waiter = Some((id, seq));
+            (other, 0)
+        } else {
+            self.staging_waiter = None;
+            (id, staging)
+        };
         let lane = self.lanes.get_mut(&id)?;
-        let (&seq, &request) = lane.reads.first_key_value()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
-        }
-        lane.reads.pop_first();
+        let (seq, request) = lane.reads.pop_first()?;
         lane.running.insert(seq);
         self.staged += staging;
+        let class = lane.class;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
-        self.now = self.clock[class];
+        if id == preferred {
+            // Only an in-order selection moves the clocks that newly
+            // submitted classes and lanes inherit.
+            self.now = self.clock[class];
+            self.lane_now[class] = lane.clock;
+        }
         self.clock[class] += size * COST[class];
-        self.lane_now[class] = lane.clock;
         lane.clock += size;
         Some(Job {
             lane: id,
@@ -610,6 +641,18 @@ impl Lanes {
             request,
             staging,
         })
+    }
+
+    fn next_lane(&self, eligible: impl Fn(u64, &Request) -> bool) -> Option<u64> {
+        self.lanes
+            .iter()
+            .filter_map(|(&id, lane)| {
+                let (&seq, request) = lane.reads.first_key_value()?;
+                let rank = (self.clock[lane.class], lane.class, lane.clock, seq, id);
+                eligible(id, request).then_some(rank)
+            })
+            .min()
+            .map(|(_, _, _, _, id)| id)
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -1537,6 +1580,7 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            staging_waiter: None,
             starved: false,
             clock: [0; 3],
             now: 0,
@@ -1605,6 +1649,82 @@ mod tests {
     }
 
     #[test]
+    fn raw_reads_from_another_queue_do_not_starve_a_staging_waiter() {
+        let mut l = lanes(100);
+        for (id, priority) in [(0, 0), (1, 1), (2, 1), (3, 0)] {
+            l.lanes.insert(id, Lane::new(priority, 64));
+        }
+        read(&mut l, 0, ZLIB, 60);
+        l.submit(0);
+        let active = l.start().unwrap();
+        read(&mut l, 1, ZLIB, 120);
+        read(&mut l, 1, 0, 16); // Must not pass its own queue head.
+        l.submit(1);
+        read(&mut l, 3, ZLIB, 40); // Would take the available space if it passed the waiter.
+        l.submit(3);
+
+        for _ in 0..64 {
+            read(&mut l, 2, 0, 16);
+            l.submit(2);
+            let raw = l
+                .start()
+                .expect("another queue can read directly while staging is busy");
+            assert_eq!((raw.lane, raw.staging), (2, 0));
+            l.finish(&raw, Ok(()));
+            assert_eq!(l.staged, 60);
+        }
+        // The backfilled queue shared the waiter's class and used enough
+        // service to make the other buffered queue rank ahead of that class.
+        assert!(l.clock[2] > l.clock[1]);
+        read(&mut l, 2, 0, 16);
+        l.submit(2);
+        l.finish(&active, Ok(()));
+        let large = l.start().unwrap();
+        assert_eq!((large.lane, large.staging, l.staged), (1, 120, 120));
+        assert!(l.start().is_none(), "no new read starts while over budget");
+        l.finish(&large, Ok(()));
+        let next = l.start().unwrap();
+        assert_eq!((next.lane, next.staging), (3, 40));
+    }
+
+    #[test]
+    fn staging_wait_without_an_eligible_head_leaves_the_schedule_unchanged() {
+        let mut l = lanes(100);
+        for id in 0..4 {
+            l.lanes.insert(id, Lane::new(0, 64));
+        }
+        read(&mut l, 0, ZLIB, 60);
+        l.submit(0);
+        let active = l.start().unwrap();
+        read(&mut l, 1, ZLIB, 80);
+        read(&mut l, 1, 0, 16);
+        read(&mut l, 2, MEMORY_SOURCE | ZLIB, 16); // Uncharged but not a plain read.
+        read(&mut l, 2, MEMORY_SOURCE, 16);
+        read(&mut l, 3, ZLIB, 20); // Fits now, but could delay the waiter.
+        (1..4).for_each(|id| l.submit(id));
+
+        let schedule = (l.clock, l.now, l.lane_now);
+        let heads = |l: &Lanes| {
+            (1..4)
+                .map(|id| {
+                    let lane = &l.lanes[&id];
+                    (lane.clock, lane.reads.keys().copied().collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>()
+        };
+        let pending = heads(&l);
+        assert!(l.start().is_none());
+        assert!(l.start().is_none());
+        assert_eq!((l.clock, l.now, l.lane_now), schedule);
+        assert_eq!(heads(&l), pending);
+        assert_eq!((l.staged, l.starved, l.refused), (60, true, 2));
+
+        l.finish(&active, Ok(()));
+        let next = l.start().unwrap();
+        assert_eq!((next.lane, next.staging), (1, 80));
+    }
+
+    #[test]
     fn a_status_waits_for_every_earlier_read() {
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 64));
@@ -1631,6 +1751,87 @@ mod tests {
         assert_eq!(results(), (E_PENDING, E_PENDING));
         l.finish(&jobs[1], Err(INVALID_DATA));
         assert_eq!(results(), (INVALID_DATA, S_OK));
+    }
+
+    #[test]
+    fn backfilled_file_reads_keep_their_payloads_and_status_order() {
+        let plain = pattern(4096);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let mut contents = packed.clone();
+        contents.extend_from_slice(&plain);
+        let (_dir, file) = file_with(&contents);
+        let array: Array = status_array(3).cast();
+        let mut l = lanes(packed.len() as u64);
+        for id in 0..3 {
+            l.lanes.insert(id, Lane::new(0, 64));
+        }
+        let push_read = |l: &mut Lanes, id, options, offset, size, out: &mut [u8]| {
+            let request = request(
+                options,
+                out.as_mut_ptr().cast(),
+                out.len(),
+                file,
+                offset,
+                size,
+            );
+            l.lanes
+                .get_mut(&id)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Read(request));
+        };
+        let push_status = |l: &mut Lanes, id, index| {
+            add_ref_instance(array);
+            let status = Status { array, index };
+            status.entry().store(E_PENDING, Ordering::Release);
+            l.lanes
+                .get_mut(&id)
+                .unwrap()
+                .unsubmitted
+                .push(Command::Status(status));
+        };
+        let results = || [0, 1, 2].map(|i| result(array.cast(), i));
+        let (mut active, mut blocked) = (vec![0; plain.len()], vec![0; plain.len()]);
+        let (mut first, mut second) = ([0u8; 16], [0u8; 16]);
+
+        push_read(&mut l, 0, ZLIB, 0, packed.len(), &mut active);
+        l.submit(0);
+        let active_job = l.start().unwrap();
+        push_read(&mut l, 1, ZLIB, 0, packed.len(), &mut blocked);
+        push_status(&mut l, 1, 0);
+        l.submit(1);
+        let raw_offset = packed.len() as u64 + 100;
+        push_read(&mut l, 2, 0, raw_offset, first.len(), &mut first);
+        push_status(&mut l, 2, 1);
+        push_read(&mut l, 2, 0, raw_offset + 100, second.len(), &mut second);
+        push_status(&mut l, 2, 2);
+        l.submit(2);
+
+        let first_job = l.start().unwrap();
+        let second_job = l.start().unwrap();
+        assert_eq!(first_job.request.offset, raw_offset);
+        assert_eq!(second_job.request.offset, raw_offset + 100);
+        assert_eq!(l.staged, packed.len() as u64);
+
+        // Workers may finish in reverse order; neither notification may
+        // pass the earlier read, and the other queue stays pending.
+        l.finish(&second_job, execute(&second_job.request));
+        assert_eq!(results(), [E_PENDING; 3]);
+        l.finish(&first_job, execute(&first_job.request));
+        assert_eq!(results(), [E_PENDING, S_OK, S_OK]);
+        assert_eq!(first, plain[100..116]);
+        assert_eq!(second, plain[200..216]);
+
+        l.finish(&active_job, execute(&active_job.request));
+        let blocked_job = l.start().unwrap();
+        assert_eq!(blocked_job.lane, 1);
+        l.finish(&blocked_job, execute(&blocked_job.request));
+        assert_eq!(results(), [S_OK; 3]);
+        assert_eq!(active, plain);
+        assert_eq!(blocked, plain);
+        assert_eq!(l.staged, 0);
+        release(array);
+        release::<File>(file.cast());
     }
 
     #[test]
